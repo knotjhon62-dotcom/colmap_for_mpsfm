@@ -684,6 +684,20 @@ class RigBundleAdjuster : public BundleAdjuster {
 
   std::shared_ptr<ceres::Problem>& Problem() override { return problem_; }
 
+  Reconstruction& GetReconstruction() { return reconstruction_; }
+
+  // Loss functions of residuals added after construction (the problem does not own loss functions).
+  std::vector<std::unique_ptr<ceres::LossFunction>> depth_loss_functions_;
+
+  // Pose blocks of a rig image, used to attach extra residuals to the shared rig pose.
+  Rigid3d& RigFromWorld(const image_t image_id) {
+    return *image_id_to_rig_from_world_.at(image_id);
+  }
+  Rigid3d& CamFromRig(const image_t image_id) {
+    return image_id_to_camera_rig_.at(image_id)->CamFromRig(
+        reconstruction_.Image(image_id).CameraId());
+  }
+
   void AddImageToProblem(const image_t image_id,
                          Reconstruction& reconstruction) {
     const double max_squared_reproj_error =
@@ -1224,6 +1238,67 @@ void DepthPriorBundleAdjuster(ceres::Problem* problem,
         loss_function,
         cam_rot,
         cam_trans,
+        point3D.xyz.data(),
+        shift_scale_ptr);
+  }
+}
+
+void RigDepthPriorBundleAdjuster(
+    BundleAdjuster& adjuster,
+    image_t image_id,
+    const std::vector<point3D_t>& point3D_ids,
+    const std::vector<double>& depths,
+    const std::vector<double>& loss_magnitudes,
+    const std::vector<double>& loss_params,
+    BundleAdjustmentOptions::LossFunctionType loss_type,
+    double* shift_scale_ptr) {
+  if (point3D_ids.size() != depths.size() ||
+      point3D_ids.size() != loss_magnitudes.size() ||
+      point3D_ids.size() != loss_params.size()) {
+    throw std::runtime_error("Input vectors must have the same size");
+  }
+  auto* rig_adjuster = dynamic_cast<RigBundleAdjuster*>(&adjuster);
+  if (rig_adjuster == nullptr) {
+    throw std::runtime_error(
+        "RigDepthPriorBundleAdjuster requires an adjuster from "
+        "CreateRigBundleAdjuster");
+  }
+  ceres::Problem& problem = *rig_adjuster->Problem();
+  Reconstruction& reconstruction = rig_adjuster->GetReconstruction();
+
+  // Throws std::out_of_range if the image is not part of a camera rig.
+  Rigid3d& rig_from_world = rig_adjuster->RigFromWorld(image_id);
+  Rigid3d& cam_from_rig = rig_adjuster->CamFromRig(image_id);
+  double* cam_from_rig_rot = cam_from_rig.rotation.coeffs().data();
+  double* cam_from_rig_trans = cam_from_rig.translation.data();
+  double* rig_from_world_rot = rig_from_world.rotation.coeffs().data();
+  double* rig_from_world_trans = rig_from_world.translation.data();
+  if (!problem.HasParameterBlock(rig_from_world_rot) ||
+      !problem.HasParameterBlock(rig_from_world_trans) ||
+      !problem.HasParameterBlock(cam_from_rig_rot) ||
+      !problem.HasParameterBlock(cam_from_rig_trans)) {
+    throw std::runtime_error(
+        "Image has no reprojection residuals in the rig problem; refusing to "
+        "add unconstrained pose blocks");
+  }
+
+  for (size_t i = 0; i < point3D_ids.size(); ++i) {
+    Point3D& point3D = reconstruction.Point3D(point3D_ids[i]);
+    BundleAdjustmentOptions loss_opts;
+    loss_opts.loss_function_type = loss_type;
+    loss_opts.loss_function_scale = loss_params[i];
+    loss_opts.loss_function_magnitude = loss_magnitudes[i];
+    // The problem was created with DO_NOT_TAKE_OWNERSHIP for loss functions;
+    // keep these alive as long as the adjuster.
+    rig_adjuster->depth_loss_functions_.emplace_back(
+        loss_opts.CreateLossFunction());
+    problem.AddResidualBlock(
+        RigLogScaledDepthErrorCostFunction::Create(depths[i]),
+        rig_adjuster->depth_loss_functions_.back().get(),
+        cam_from_rig_rot,
+        cam_from_rig_trans,
+        rig_from_world_rot,
+        rig_from_world_trans,
         point3D.xyz.data(),
         shift_scale_ptr);
   }
