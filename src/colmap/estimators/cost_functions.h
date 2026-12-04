@@ -628,6 +628,42 @@ struct ScaledDepthErrorCostFunction {
    const double depth_;
  };
 
+// Depth prior for a camera that belongs to a rig: the camera pose is cam_from_rig * rig_from_world, so the residual
+// must be attached to the shared rig_from_world block (and the, usually constant, cam_from_rig block). Binding the
+// image's own CamFromWorld() instead would add a phantom pose block that RigBundleAdjuster overwrites afterwards.
+struct RigLogScaledDepthErrorCostFunction {
+ public:
+  explicit RigLogScaledDepthErrorCostFunction(const double depth) : depth_(depth) {}
+
+  static ceres::CostFunction* Create(const double depth) {
+    return new ceres::AutoDiffCostFunction<RigLogScaledDepthErrorCostFunction, 1, 4, 3, 4, 3, 3, 2>(
+        new RigLogScaledDepthErrorCostFunction(depth));
+  }
+
+  template <typename T>
+  bool operator()(const T* const cam_from_rig_rotation,
+                  const T* const cam_from_rig_translation,
+                  const T* const rig_from_world_rotation,
+                  const T* const rig_from_world_translation,
+                  const T* const point3D,
+                  const T* const shift_scale,
+                  T* residuals) const {
+    const Eigen::Matrix<T, 3, 1> point_in_rig =
+        EigenQuaternionMap<T>(rig_from_world_rotation) * EigenVector3Map<T>(point3D) +
+        EigenVector3Map<T>(rig_from_world_translation);
+    const T d_pred = (EigenQuaternionMap<T>(cam_from_rig_rotation) * point_in_rig)[2] + cam_from_rig_translation[2];
+    if (d_pred <= T(0)) {
+      *residuals = T(0);
+      return true;
+    }
+    *residuals = ceres::log(d_pred) - (ceres::log(T(depth_)) + shift_scale[1]);
+    return true;
+  }
+
+ private:
+  const double depth_;
+};
+
 template <template <typename> class CostFunctor, typename... Args>
 ceres::CostFunction* CreateCameraCostFunction(
     const CameraModelId camera_model_id, Args&&... args) {
