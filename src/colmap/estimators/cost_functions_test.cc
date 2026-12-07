@@ -36,10 +36,43 @@
 #include "colmap/math/random.h"
 #include "colmap/sensor/models.h"
 
+#include <array>
+
 #include <gtest/gtest.h>
 
 namespace colmap {
 namespace {
+
+TEST(RigLogScaledDepthErrorCostFunction, CompositionAndJacobian) {
+  Rigid3d sensor(Eigen::Quaterniond(Eigen::AngleAxisd(0.13, Eigen::Vector3d::UnitX())),
+                 Eigen::Vector3d(-0.12, 0.02, 0.0));
+  Rigid3d rig(Eigen::Quaterniond(Eigen::AngleAxisd(-0.2, Eigen::Vector3d::UnitY())),
+              Eigen::Vector3d(0.0, 0.3, 0.2));
+  Eigen::Vector3d xyz(0.3, -0.2, 4.0);
+  double scale[2] = {0, 0.05};
+  double* blocks[] = {sensor.rotation.coeffs().data(), sensor.translation.data(),
+                      rig.rotation.coeffs().data(), rig.translation.data(), xyz.data(), scale};
+  std::unique_ptr<ceres::CostFunction> cost(RigLogScaledDepthErrorCostFunction::Create(3.0));
+  std::array<std::array<double, 4>, 6> jacobian{};
+  double* jac[6];
+  for (size_t i = 0; i < 6; ++i) jac[i] = jacobian[i].data();
+  double residual;
+  ASSERT_TRUE(cost->Evaluate(blocks, &residual, jac));
+  EXPECT_NEAR(residual, std::log(((sensor * rig) * xyz).z() / 3.0) - scale[1], 1e-12);
+  for (size_t i = 0; i < 6; ++i) {
+    for (int j = 0; j < cost->parameter_block_sizes()[i]; ++j) {
+      const double original = blocks[i][j];
+      const double h = 1e-6;
+      double plus, minus;
+      blocks[i][j] = original + h;
+      ASSERT_TRUE(cost->Evaluate(blocks, &plus, nullptr));
+      blocks[i][j] = original - h;
+      ASSERT_TRUE(cost->Evaluate(blocks, &minus, nullptr));
+      blocks[i][j] = original;
+      EXPECT_NEAR(jac[i][j], (plus - minus) / (2 * h), 1e-6);
+    }
+  }
+}
 
 TEST(ReprojErrorCostFunctor, Nominal) {
   using CostFunctor = ReprojErrorCostFunctor<SimplePinholeCameraModel>;
