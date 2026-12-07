@@ -189,6 +189,12 @@ void BindBundleAdjuster(py::module& m) {
       .def_property_readonly("options", &BundleAdjuster::Options)
       .def_property_readonly("config", &BundleAdjuster::Config);
 
+  m.def("solve_metric_stereo_rig", &SolveMetricStereoRig,
+        "reconstruction"_a, "snapshots"_a, "right_from_left"_a,
+        "priors"_a, "max_reproj_error"_a = 4.0,
+        "Optimize a fixed-calibration stereo rig in place. Return the number "
+        "of accepted metric depth residuals.");
+
   m.def("create_default_bundle_adjuster",
         CreateDefaultBundleAdjuster,
         "options"_a,
