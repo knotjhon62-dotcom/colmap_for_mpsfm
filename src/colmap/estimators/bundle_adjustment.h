@@ -29,6 +29,9 @@
 
 #pragma once
 
+#include <map>
+#include <tuple>
+
 #include "colmap/scene/camera_rig.h"
 #include "colmap/scene/reconstruction.h"
 #include "colmap/util/eigen_alignment.h"
@@ -262,10 +265,9 @@ void DepthPriorBundleAdjuster(ceres::Problem* problem,
                               bool fix_shift = false,
                               bool fix_scale = false);
 
-// Adds a log-depth prior for an image that belongs to a camera rig, attached to the shared rig_from_world block of
-// its snapshot (and the cam_from_rig block, which is constant when refine_relative_poses is false). `adjuster` must
-// have been created by CreateRigBundleAdjuster. The image must already be part of the problem with observations,
-// otherwise the pose blocks would be new unconstrained variables, so this throws instead.
+// Attach log-depth priors to an existing rig adjuster's shared pose blocks.
+// Only image-point observations accepted by its reprojection filter contribute.
+// The caller owns shift_scale_ptr and must keep it alive throughout the solve.
 void RigDepthPriorBundleAdjuster(BundleAdjuster& adjuster,
                                  image_t image_id,
                                  const std::vector<point3D_t>& point3D_ids,
@@ -274,6 +276,13 @@ void RigDepthPriorBundleAdjuster(BundleAdjuster& adjuster,
                                  const std::vector<double>& loss_params,
                                  BundleAdjustmentOptions::LossFunctionType loss_type,
                                  double* shift_scale_ptr);
+
+size_t SolveMetricStereoRig(
+    Reconstruction& reconstruction,
+    const std::vector<std::vector<image_t>>& snapshots,
+    const Rigid3d& right_from_left,
+    const std::map<image_t, std::vector<std::tuple<point3D_t, double, double>>>& priors,
+    double max_reproj_error);
 
 void PrintSolverSummary(const ceres::Solver::Summary& summary,
                         const std::string& header);
