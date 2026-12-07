@@ -684,6 +684,8 @@ class RigBundleAdjuster : public BundleAdjuster {
 
   std::shared_ptr<ceres::Problem>& Problem() override { return problem_; }
 
+  std::unordered_map<image_t, std::unordered_set<point3D_t>> accepted_points;
+
   Reconstruction& GetReconstruction() { return reconstruction_; }
 
   // Loss functions of residuals added after construction (the problem does not own loss functions).
@@ -739,9 +741,7 @@ class RigBundleAdjuster : public BundleAdjuster {
       cam_from_rig_translation = image.CamFromWorld().translation.data();
     }
 
-    // Collect cameras for final parameterization.
     THROW_CHECK(image.HasCameraId());
-    camera_ids_.insert(image.CameraId());
 
     // The number of added observations for the current image.
     size_t num_observations = 0;
@@ -784,6 +784,7 @@ class RigBundleAdjuster : public BundleAdjuster {
               camera_params);
         }
       } else {
+        accepted_points[image_id].insert(point2D.point3D_id);
         problem_->AddResidualBlock(
             CreateCameraCostFunction<RigReprojErrorCostFunctor>(camera.model_id,
                                                                 point2D.xy),
@@ -798,6 +799,7 @@ class RigBundleAdjuster : public BundleAdjuster {
     }
 
     if (num_observations > 0) {
+      camera_ids_.insert(image.CameraId());
       parameterized_cams_from_rig_rotations_.insert(cam_from_rig_rotation);
 
       if (camera_rig != nullptr) {
@@ -1266,6 +1268,18 @@ void RigDepthPriorBundleAdjuster(
   ceres::Problem& problem = *rig_adjuster->Problem();
   Reconstruction& reconstruction = rig_adjuster->GetReconstruction();
 
+  if (!shift_scale_ptr) {
+    throw std::invalid_argument("Missing shift-scale parameter block");
+  }
+  for (size_t i = 0; i < depths.size(); ++i) {
+    if (!reconstruction.ExistsPoint3D(point3D_ids[i]) ||
+        !std::isfinite(depths[i]) || depths[i] <= 0 ||
+        !std::isfinite(loss_magnitudes[i]) || loss_magnitudes[i] <= 0 ||
+        !std::isfinite(loss_params[i]) || loss_params[i] <= 0) {
+      throw std::invalid_argument("Invalid rig depth measurement or weight");
+    }
+  }
+
   // Throws std::out_of_range if the image is not part of a camera rig.
   Rigid3d& rig_from_world = rig_adjuster->RigFromWorld(image_id);
   Rigid3d& cam_from_rig = rig_adjuster->CamFromRig(image_id);
@@ -1273,6 +1287,8 @@ void RigDepthPriorBundleAdjuster(
   double* cam_from_rig_trans = cam_from_rig.translation.data();
   double* rig_from_world_rot = rig_from_world.rotation.coeffs().data();
   double* rig_from_world_trans = rig_from_world.translation.data();
+  const auto accepted = rig_adjuster->accepted_points.find(image_id);
+  if (accepted == rig_adjuster->accepted_points.end()) return;
   if (!problem.HasParameterBlock(rig_from_world_rot) ||
       !problem.HasParameterBlock(rig_from_world_trans) ||
       !problem.HasParameterBlock(cam_from_rig_rot) ||
@@ -1283,6 +1299,7 @@ void RigDepthPriorBundleAdjuster(
   }
 
   for (size_t i = 0; i < point3D_ids.size(); ++i) {
+    if (!accepted->second.count(point3D_ids[i])) continue;
     Point3D& point3D = reconstruction.Point3D(point3D_ids[i]);
     BundleAdjustmentOptions loss_opts;
     loss_opts.loss_function_type = loss_type;
@@ -1302,6 +1319,71 @@ void RigDepthPriorBundleAdjuster(
         point3D.xyz.data(),
         shift_scale_ptr);
   }
+}
+
+size_t SolveMetricStereoRig(
+    Reconstruction& reconstruction,
+    const std::vector<std::vector<image_t>>& snapshots,
+    const Rigid3d& right_from_left,
+    const std::map<image_t, std::vector<std::tuple<point3D_t, double, double>>>& priors,
+    double max_reproj_error) {
+  THROW_CHECK(!snapshots.empty());
+  THROW_CHECK(std::isfinite(max_reproj_error) && max_reproj_error > 0);
+  THROW_CHECK_EQ(snapshots.front().size(), 2);
+  const auto& first = snapshots.front();
+  const camera_t left = reconstruction.Image(first[0]).CameraId();
+  const camera_t right = reconstruction.Image(first[1]).CameraId();
+  std::vector<CameraRig> rigs(1);
+  rigs[0].AddCamera(left, Rigid3d());
+  rigs[0].AddCamera(right, right_from_left);
+  rigs[0].SetRefCameraId(left);
+  BundleAdjustmentConfig config;
+  for (const auto& pair : snapshots) {
+    THROW_CHECK_EQ(pair.size(), 2);
+    THROW_CHECK_EQ(reconstruction.Image(pair[0]).CameraId(), left);
+    THROW_CHECK_EQ(reconstruction.Image(pair[1]).CameraId(), right);
+    rigs[0].AddSnapshot(pair);
+    for (const auto id : pair) config.AddImage(id);
+  }
+  config.SetConstantCamIntrinsics(left);
+  config.SetConstantCamIntrinsics(right);
+  BundleAdjustmentOptions opts;
+  opts.loss_function_type = BundleAdjustmentOptions::LossFunctionType::SOFT_L1;
+  RigBundleAdjustmentOptions rig_opts;
+  rig_opts.refine_relative_poses = false;
+  rig_opts.max_reproj_error = max_reproj_error;
+  double metric_scale[2] = {0, 0};
+  auto ba = CreateRigBundleAdjuster(opts, rig_opts, config, reconstruction, rigs);
+  auto& rig_ba = dynamic_cast<RigBundleAdjuster&>(*ba);
+  auto& problem = *ba->Problem();
+  auto& anchor = rig_ba.RigFromWorld(first[0]);
+  THROW_CHECK(problem.HasParameterBlock(anchor.rotation.coeffs().data()))
+      << "First snapshot has no accepted reprojections";
+  problem.SetParameterBlockConstant(anchor.rotation.coeffs().data());
+  problem.SetParameterBlockConstant(anchor.translation.data());
+  const int initial = problem.NumResidualBlocks();
+  for (const auto& [id, samples] : priors) {
+    THROW_CHECK(config.HasImage(id) && reconstruction.Image(id).CameraId() == left);
+    std::vector<point3D_t> ids;
+    std::vector<double> depths, weights, scales;
+    std::unordered_set<point3D_t> unique;
+    for (const auto& [point_id, depth, sigma_log] : samples) {
+      THROW_CHECK(unique.insert(point_id).second);
+      THROW_CHECK(std::isfinite(sigma_log) && sigma_log > 0);
+      ids.push_back(point_id);
+      depths.push_back(depth);
+      weights.push_back(1.0 / (sigma_log * sigma_log));
+      scales.push_back(sigma_log);
+    }
+    RigDepthPriorBundleAdjuster(*ba, id, ids, depths, weights, scales,
+                                opts.loss_function_type, metric_scale);
+  }
+  if (problem.HasParameterBlock(metric_scale)) {
+    problem.SetParameterBlockConstant(metric_scale);
+  }
+  const auto summary = ba->Solve();
+  THROW_CHECK(summary.IsSolutionUsable()) << summary.BriefReport();
+  return problem.NumResidualBlocks() - initial;
 }
 
 }  // namespace colmap
